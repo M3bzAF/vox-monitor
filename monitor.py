@@ -1,4 +1,4 @@
-"""Monitor VOX Egypt's public showtime calendar using Playwright.
+"""Monitor VOX Egypt's public showtime calendar via direct HTTPS (curl HTTP/1.1).
 
 Python 3.12; no credentials in source. Example:
     python monitor.py --mode connection-test
@@ -14,15 +14,18 @@ import os
 import re
 import smtplib
 import ssl
+import subprocess
+import tempfile
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
+from vox_html import extract_snapshot
+
 ROOT = Path(__file__).resolve().parent
 STATE_PATH = ROOT / "data" / "notified_dates.json"
-EXTRACT = ROOT / "extract.js"
 BASE_URL = (
     "https://egy.voxcinemas.com/showtimes?c=city-centre-almaza"
     "&c=mall-of-egypt&m=avengers-doomsday-infinity-vision"
@@ -124,54 +127,51 @@ def active_showtimes(snapshot: dict) -> dict[str, list[str]]:
     return result
 
 
-class BrowserFetcher:
-    """A real headless Chromium browser, without proxy or bot-protection bypass."""
-    def __enter__(self):
-        from playwright.sync_api import sync_playwright
-
-        self.driver = sync_playwright().start()
-        try:
-            self.browser = self.driver.chromium.launch(
-                headless=True,
-                    args=["--disable-http2"]
-            )
-            self.context = self.browser.new_context(locale="en-GB", timezone_id="Africa/Cairo")
-            self.page = self.context.new_page()
-            self.extract = EXTRACT.read_text(encoding="utf-8-sig")
-            return self
-        except Exception:
-            self.driver.stop()
-            raise
-
-    def __exit__(self, *_):
-        try:
-            self.browser.close()
-        finally:
-            self.driver.stop()
+class HTTPFetcher:
+    """Use the exact direct HTTP/1.1 method confirmed by GitHub diagnostics."""
 
     def __call__(self, url: str) -> dict:
-        from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
-
-        LOG.info("Opening %s", url)
-        try:
-            response = self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        except PlaywrightTimeout as exc:
-            raise MonitorError("VOX navigation timed out (30 seconds).") from exc
-        except PlaywrightError as exc:
-            raise MonitorError(f"Browser navigation failed: {exc}") from exc
-        if not response:
-            raise MonitorError("No HTTP response from VOX.")
-        LOG.info("VOX HTTP %d; page title: %s", response.status, self.page.title())
-        if response.status != 200:
-            raise MonitorError(f"VOX returned HTTP {response.status}.")
-        p = urlsplit(self.page.url)
+        # Restrict this monitor to the requested public VOX endpoint.
+        p = urlsplit(url)
         if p.scheme != "https" or p.netloc.lower() != "egy.voxcinemas.com" or p.path != "/showtimes":
-            raise MonitorError("VOX redirected to a different page.")
-        try:
-            self.page.locator("div.scroll div.viewport > ol").first.wait_for(state="attached", timeout=15000)
-        except PlaywrightTimeout as exc:
-            raise MonitorError("Date calendar did not load within 15 seconds. VOX may have denied cloud access.") from exc
-        return self.page.evaluate(self.extract)
+            raise MonitorError("Unexpected VOX URL.")
+        LOG.info("Fetching via HTTP/1.1: %s", url)
+        with tempfile.TemporaryDirectory() as directory:
+            body = Path(directory) / "vox.html"
+            args = [
+                "curl", "--http1.1", "--silent", "--show-error",
+                "--connect-timeout", "10", "--max-time", "25",
+                "--max-filesize", "8388608", "--output", str(body),
+                "--write-out", "%{http_code}\t%{http_version}\t%{time_total}", url,
+            ]
+            try:
+                proc = subprocess.run(args, text=True, capture_output=True, timeout=30)
+            except subprocess.TimeoutExpired as exc:
+                raise MonitorError("HTTP request exceeded 30 seconds.") from exc
+            except FileNotFoundError as exc:
+                raise MonitorError("curl is required and must be available on PATH.") from exc
+
+            fields = proc.stdout.strip().split("\t")
+            fields += [""] * (3 - len(fields))
+            code, protocol, seconds = fields[:3]
+            LOG.info("VOX HTTP %s; protocol %s; total %s seconds", code or "(none)",
+                     protocol or "(none)", seconds or "(unknown)")
+            if proc.returncode != 0:
+                error = proc.stderr.strip()[:400]
+                raise MonitorError(f"curl failed (exit {proc.returncode}): {error}")
+            if code != "200":
+                raise MonitorError(f"VOX returned HTTP {code or '(unknown)'}.")
+            if not body.exists():
+                raise MonitorError("VOX returned no response body.")
+            snapshot = extract_snapshot(body.read_text(encoding="utf-8-sig", errors="replace"), MOVIE)
+        LOG.info("VOX page title: %s", snapshot["title"] or "(none)")
+        # Never interpret challenge/denial/error pages as booking availability.
+        if re.search(r"access denied|request blocked|forbidden|verify (?:that )?you are human|just a moment|captcha",
+                     snapshot["title"], re.I):
+            raise MonitorError("VOX returned an access-denial or verification page.")
+        if not snapshot["calendars"]:
+            raise MonitorError("Expected date-calendar markup missing in the direct HTTP response.")
+        return snapshot
 
 
 def load_state(path: Path = STATE_PATH) -> set[date]:
@@ -304,11 +304,11 @@ def main() -> int:
         if args.mode == "monitor":
             credentials()
         today = cairo_today()
-        with BrowserFetcher() as fetch:
-            if args.mode == "connection-test":
-                connection_test(fetch, today)
-            else:
-                monitor(fetch, send_email, today)
+        fetch = HTTPFetcher()
+        if args.mode == "connection-test":
+            connection_test(fetch, today)
+        else:
+            monitor(fetch, send_email, today)
         return 0
     except MonitorError as exc:
         LOG.error("%s", exc)

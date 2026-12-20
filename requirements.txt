@@ -1,2 +1,2 @@
-playwright==1.66.1
+# Only needed on Windows for Cairo time zone information.
 tzdata; sys_platform == "win32"
