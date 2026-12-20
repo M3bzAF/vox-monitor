@@ -131,7 +131,10 @@ class BrowserFetcher:
 
         self.driver = sync_playwright().start()
         try:
-            self.browser = self.driver.chromium.launch(headless=True)
+            self.browser = self.driver.chromium.launch(
+                headless=True,
+                    args=["--disable-http2"]
+            )
             self.context = self.browser.new_context(locale="en-GB", timezone_id="Africa/Cairo")
             self.page = self.context.new_page()
             self.extract = EXTRACT.read_text(encoding="utf-8-sig")
