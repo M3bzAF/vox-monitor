@@ -1,0 +1,178 @@
+# Manual only; does not send mail, change alert history, or schedule checks.
+name: VOX connection diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VOX_URL: 'https://egy.voxcinemas.com/showtimes?c=city-centre-almaza&c=mall-of-egypt&m=avengers-doomsday-infinity-vision'
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Test basic internet and VOX HTTP response
+        id: probe
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          url = os.environ["VOX_URL"]
+          output = os.environ["GITHUB_OUTPUT"]
+          deny_title = re.compile(r"access denied|request blocked|forbidden|verify (?:that )?you are human|just a moment|captcha", re.I)
+
+          def finish(outcome):
+              with open(output, "a", encoding="utf-8") as f:
+                  f.write("outcome=" + outcome + "\n")
+              print("HTTP probe outcome:", outcome)
+
+          def probe(label, target, version):
+              with tempfile.TemporaryDirectory() as directory:
+                  body = Path(directory) / "response.html"
+                  args = ["curl", version, "--silent", "--show-error",
+                          "--connect-timeout", "10", "--max-time", "20",
+                          "--output", str(body), "--write-out",
+                          "%{http_code}\t%{http_version}\t%{time_namelookup}\t%{time_connect}\t%{time_appconnect}\t%{time_starttransfer}\t%{time_total}",
+                          target]
+                  print("\n", label, flush=True)
+                  proc = subprocess.run(args, text=True, capture_output=True, timeout=25)
+                  fields = proc.stdout.strip().split("\t")
+                  fields += [""] * (7 - len(fields))
+                  code, protocol, dns, tcp, tls, first_byte, total = fields[:7]
+                  print(json.dumps(dict(code=code, protocol=protocol, dns_seconds=dns,
+                                        tcp_seconds=tcp, tls_seconds=tls, first_byte_seconds=first_byte,
+                                        total_seconds=total, curl_exit=proc.returncode)))
+                  if proc.stderr:
+                      print("curl:", proc.stderr.strip()[:500])
+                  html = body.read_bytes()[:300000].decode("utf-8", errors="ignore") if body.exists() else ""
+                  title = re.search(r"<title[^>]*>([^<]*)</title>", html, re.I)
+                  page_title = title.group(1).strip() if title else ""
+                  print("Page title:", page_title[:150] or "(not received)")
+                  denied = code in {"401", "403", "429", "451"} or bool(deny_title.search(page_title))
+                  valid = code == "200" and proc.returncode == 0 and (
+                      "movie-compare" in html and "avengers-doomsday-infinity-vision" in html
+                      and "viewport" in html)
+                  return code, denied, valid
+
+          control, _, _ = probe("CONTROL: public HTTPS test", "https://example.com/", "--http1.1")
+          if control != "200":
+              print("Control request did not return 200. Runner internet connectivity may be the issue.")
+
+          for version in ("--http1.1", "--http2"):
+              code, denied, valid = probe("VOX " + version, url, version)
+              if denied:
+                  print("Explicit access restriction or rate limit detected. No further VOX tests.")
+                  finish("denied")
+                  raise SystemExit(0)
+              if valid:
+                  print("The HTTP response contains expected VOX HTML markers. Direct HTML fetch is a viable candidate.")
+                  finish("http-ok")
+                  raise SystemExit(0)
+          finish("browser-needed")
+          PY
+
+      - name: Install browsers only when protocol tests are inconclusive
+        if: steps.probe.outputs.outcome == 'browser-needed'
+        run: |
+          python -m pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium firefox
+
+      - name: Check initial document response and booking calendar
+        if: steps.probe.outputs.outcome == 'browser-needed'
+        run: |
+          python -u - <<'PY'
+          import os
+          import re
+          from playwright.sync_api import sync_playwright, Error, TimeoutError
+
+          target = os.environ["VOX_URL"]
+          deny = re.compile(r"access denied|request blocked|forbidden|verify (?:that )?you are human|just a moment|captcha", re.I)
+
+          def test(engine, opts):
+              print("\nBROWSER:", engine.name, flush=True)
+              browser = engine.launch(headless=True, **opts)
+              try:
+                  page = browser.new_page(locale="en-GB", timezone_id="Africa/Cairo")
+                  print("Phase 1: wait for main document response (20 seconds)", flush=True)
+                  try:
+                      response = page.goto(target, wait_until="commit", timeout=20000)
+                  except TimeoutError:
+                      print("No main-document response within 20 seconds.")
+                      return "no-response"
+                  except Error as exc:
+                      print("Navigation error:", str(exc)[:600])
+                      return "navigation-error"
+                  if response is None:
+                      print("No HTTP response.")
+                      return "no-response"
+                  print("Main document HTTP:", response.status, "URL:", page.url, flush=True)
+                  if response.status in {401, 403, 429, 451}:
+                      print("Explicit access restriction or rate limit detected.")
+                      return "denied"
+                  if response.status != 200:
+                      return "other-http-error"
+
+                  print("Phase 2: wait for calendar markup (20 seconds)", flush=True)
+                  try:
+                      calendar = page.locator("div.scroll div.viewport > ol").first
+                      calendar.wait_for(state="attached", timeout=20000)
+                      print("Calendar text:", calendar.inner_text(timeout=5000))
+                      print("BROWSER CALENDAR FOUND:", engine.name)
+                      return "calendar-ok"
+                  except (Error, TimeoutError) as exc:
+                      # The response arrived; the calendar did not. Title is
+                      # checked only to classify denial, not to solve challenges.
+                      try:
+                          title = page.title()
+                      except Error:
+                          title = ""
+                      print("Page title:", title[:150] or "(empty)")
+                      if deny.search(title):
+                          print("Explicit challenge or access denial detected.")
+                          return "denied"
+                      print("Document responded but expected calendar did not load.")
+                      print("Calendar error:", str(exc)[:500])
+                      return "no-calendar"
+              finally:
+                  browser.close()
+
+          with sync_playwright() as pw:
+              outcomes = []
+              # HTTP/1.1 without waiting for other page resources, then Firefox
+              # only if the first browser had an inconclusive connection error.
+              chromium = test(pw.chromium, {"args": ["--disable-http2"]})
+              outcomes.append(("chromium", chromium))
+              if chromium not in {"calendar-ok", "denied"}:
+                  outcomes.append(("firefox", test(pw.firefox, {})))
+              print("\nFINAL BROWSER RESULTS:", outcomes)
+              if any(result == "denied" for _, result in outcomes):
+                  print("Stop: seek an authorized data source rather than attempting to circumvent this restriction.")
+                  raise SystemExit(1)
+              if not any(result == "calendar-ok" for _, result in outcomes):
+                  print("No working browser access was verified from this GitHub runner.")
+                  raise SystemExit(1)
+          PY
+
+      - name: Summarize HTTP outcome
+        if: always() && steps.probe.outputs.outcome != 'browser-needed'
+        run: |
+          echo "Outcome: ${{ steps.probe.outputs.outcome }}"
+          if [ "${{ steps.probe.outputs.outcome }}" = "denied" ]; then
+            echo "VOX explicitly declined access; stop monitoring on this host."
+            exit 1
+          fi
